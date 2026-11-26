@@ -136,18 +136,52 @@ mat_red <- calculateUMAP(
 rownames(mat_red) <- colnames(spe)
 reducedDim(spe, "UMAP") <- mat_red
 
-p <- dittoDimPlot(spe, var = "fm_id", 
+# Fixed colour per patient (dittoSeq default palette), shared by the combined
+# and the per-patient UMAPs below
+patient_levels <- sort(unique(as.character(spe$fm_id)))
+col_patients <- setNames(dittoColors()[seq_along(patient_levels)], patient_levels)
+
+p <- dittoDimPlot(spe, var = "fm_id",
              reduction.use = "UMAP", size = 1,
              do.label = TRUE,
-             legend.show=F) +
+             legend.show = TRUE,
+             color.panel = unname(col_patients[patient_levels])) +
   theme(legend.title = element_blank()) +
   ggtitle("Sample ID on UMAP")
 
 
-save_plot(p, "UMAP-vis-sampleID.pdf", width = 8, height = 6)
+save_plot(p, "UMAP-vis-sampleID.pdf", width = 9, height = 6)
 
 p
 
+```
+
+### UMAP per patient
+Each panel highlights one patient (same colour as above) on top of all other cells in grey.
+
+```{r umap-per-patient, fig.width=12, fig.height=10}
+umap_df <- data.frame(
+  UMAP1 = reducedDim(spe, "UMAP")[, 1],
+  UMAP2 = reducedDim(spe, "UMAP")[, 2],
+  fm_id = factor(as.character(spe$fm_id), levels = patient_levels)
+)
+
+# background: all cells, without the facet column so they appear in every panel
+umap_bg <- umap_df[, c("UMAP1", "UMAP2")]
+
+p_per_patient <- ggplot(umap_df, aes(UMAP1, UMAP2)) +
+  geom_point(data = umap_bg, colour = "grey85", size = 0.3) +
+  geom_point(aes(colour = fm_id), size = 0.3) +
+  scale_colour_manual(values = col_patients, guide = "none") +
+  facet_wrap(~ fm_id, ncol = 2) +
+  theme_classic() +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(size = 12, face = "bold")) +
+  ggtitle("Sample ID on UMAP, per patient")
+
+save_plot(p_per_patient, "UMAP-vis-sampleID-per-patient.pdf", width = 12, height = 10)
+
+p_per_patient
 ```
 
 
