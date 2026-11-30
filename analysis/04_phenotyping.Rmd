@@ -264,13 +264,13 @@ Single-cell marker heatmaps per phenograph cluster, before the GMM
 subclustering. Two heatmaps are saved per cluster:
 
 * `<name>.pdf`: up to 10,000 random cells of the cluster (all if fewer),
-  clustered together, with a BM/PT colour bar on top.
+  clustered together, with patient and BM/PT colour bars on top.
 * `<name>_BM_vs_PT.pdf`: one equal-width part per tissue, up to 10,000 random
   cells per tissue (all if fewer), each part clustered and scaled
   independently; the title of each part gives how many of the tissue's cells
-  in that cluster are plotted.
+  in that cluster are plotted; a patient colour bar is on top of each part.
 
-The same two heatmaps are made after subclustering and for each celltype below.
+Patient colours are not shown in the legend. The same two heatmaps are made after subclustering and for each celltype below.
 
 ```{r tissue-heatmap-helpers}
 library(ComplexHeatmap)
@@ -282,6 +282,32 @@ for (mapmet_cc_path in c("analysis/00_MapMet_color_code.R", "00_MapMet_color_cod
   if (file.exists(mapmet_cc_path)) { source(mapmet_cc_path); break }
 
 heatmap_cols <- colorRamp2(seq(0, 1, length.out = 100), viridis(100))
+
+# One fixed colour per patient for all heatmaps: hues spread around the
+# colour wheel, alternating chroma/lightness so neighbouring patients differ.
+patients <- sort(unique(as.character(spe$patient_id)))
+n_pat <- length(patients)
+col_patient <- setNames(
+  hcl(h = seq(15, 375, length.out = n_pat + 1)[seq_len(n_pat)],
+      c = rep_len(c(100, 55), n_pat), l = rep_len(c(60, 40, 75), n_pat)),
+  patients
+)
+metadata(spe)$color_vectors$col_patient <- col_patient
+
+# Patient colour bar (no legend), optionally with the BM/PT bar below it.
+top_bars <- function(patient, tissue = NULL, tissues = NULL, show_name = TRUE) {
+  if (is.null(tissue)) {
+    HeatmapAnnotation(patient = patient, col = list(patient = col_patient),
+                      show_legend = FALSE, show_annotation_name = show_name,
+                      annotation_name_side = "left")
+  } else {
+    HeatmapAnnotation(patient = patient,
+                      tissue  = factor(tissue, levels = tissues),
+                      col = list(patient = col_patient, tissue = COL_TISSUE[tissues]),
+                      show_legend = c(patient = FALSE, tissue = TRUE),
+                      annotation_name_side = "left")
+  }
+}
 fmt_n <- function(x) formatC(x, format = "d", big.mark = ",")
 
 # Scale each marker to its max over the given cells (as
@@ -294,9 +320,10 @@ scale_to_max <- function(mat) {
 
 # Previous layout: up to `max_cells` random cells (all if fewer), clustered
 # together, with a BM/PT colour bar on top.
-plot_tissue_combined_heatmap <- function(spe_sub, genes, max_cells = 10000,
+plot_tissue_combined_heatmap <- function(spe_sub, genes, title, max_cells = 10000,
                                          assay_name = "counts") {
-  tissue <- as.character(spe_sub$tissue)
+  tissue  <- as.character(spe_sub$tissue)
+  patient <- as.character(spe_sub$patient_id)
   idx <- seq_len(ncol(spe_sub))
   if (length(idx) > max_cells) idx <- sample(idx, max_cells)
 
@@ -312,14 +339,10 @@ plot_tissue_combined_heatmap <- function(spe_sub, genes, max_cells = 10000,
     mat,
     name              = "scaled\nexpression",
     col               = heatmap_cols,
-    top_annotation    = HeatmapAnnotation(
-      tissue = factor(tissue[idx], levels = tissues),
-      col    = list(tissue = COL_TISSUE[tissues]),
-      annotation_name_side = "left"
-    ),
+    top_annotation    = top_bars(patient[idx], tissue[idx], tissues),
     cluster_columns   = ncol(mat) > 1,
     cluster_rows      = nrow(mat) > 1,
-    column_title      = sprintf("%s / %s cells plotted (%s)", fmt_n(length(idx)),
+    column_title      = sprintf("%s\n%s / %s cells plotted (%s)", title, fmt_n(length(idx)),
                                 fmt_n(ncol(spe_sub)), paste(per_tissue, collapse = ", ")),
     column_title_gp   = gpar(fontsize = 11, fontface = "bold"),
     show_column_names = FALSE,
@@ -337,15 +360,18 @@ plot_tissue_split_heatmap <- function(spe_sub, genes, max_cells = 10000,
                                       tissues = c("BM", "PT"),
                                       assay_name = "counts") {
   tissue  <- as.character(spe_sub$tissue)
+  patient <- as.character(spe_sub$patient_id)
   tissues <- tissues[tissues %in% tissue]
   if (length(tissues) == 0) return(NULL)
 
   n_total <- vapply(tissues, function(t) sum(tissue == t), integer(1))
-  mats <- lapply(tissues, function(t) {
+  idx_list <- lapply(tissues, function(t) {
     idx <- which(tissue == t)
     if (length(idx) > max_cells) idx <- sample(idx, max_cells)
-    scale_to_max(as.matrix(assay(spe_sub, assay_name)[genes, idx, drop = FALSE]))
+    idx
   })
+  mats <- lapply(idx_list, function(idx)
+    scale_to_max(as.matrix(assay(spe_sub, assay_name)[genes, idx, drop = FALSE])))
   n_plot <- vapply(mats, ncol, integer(1))
 
   # drop markers that are zero in every part; one row order for all parts
@@ -364,6 +390,7 @@ plot_tissue_split_heatmap <- function(spe_sub, genes, max_cells = 10000,
       heatmap_legend_param = list(title = "scaled\nexpression\n(per tissue)"),
       show_heatmap_legend  = first,
       width                = unit(1, "null"),  # equal widths
+      top_annotation       = top_bars(patient[idx_list[[i]]], show_name = first),
       cluster_columns      = ncol(mats[[i]]) > 1,
       cluster_rows         = row_clust,
       show_row_dend        = first,
@@ -381,13 +408,15 @@ plot_tissue_split_heatmap <- function(spe_sub, genes, max_cells = 10000,
 }
 
 # Save both layouts for one cluster/celltype.
-save_tissue_heatmaps <- function(spe_sub, genes, name, subdir, max_cells = 10000) {
-  save_plot(plot_tissue_combined_heatmap(spe_sub, genes, max_cells),
-            paste0(name, ".pdf"), width = 14, height = 6, subdir = subdir)
+# `title` (cluster or celltype) is shown on top of both heatmaps.
+save_tissue_heatmaps <- function(spe_sub, genes, name, title, subdir, max_cells = 10000) {
+  save_plot(plot_tissue_combined_heatmap(spe_sub, genes, title, max_cells),
+            paste0(name, ".pdf"), width = 14, height = 6.5, subdir = subdir)
   p_split <- plot_tissue_split_heatmap(spe_sub, genes, max_cells)
   if (!is.null(p_split))
-    save_plot(p_split, paste0(name, "_BM_vs_PT.pdf"), width = 14, height = 6,
-              subdir = subdir, ht_gap = unit(5, "mm"))
+    save_plot(p_split, paste0(name, "_BM_vs_PT.pdf"), width = 14, height = 6.5,
+              subdir = subdir, ht_gap = unit(5, "mm"), column_title = title,
+              column_title_gp = gpar(fontsize = 13, fontface = "bold"))
 }
 ```
 
@@ -406,6 +435,7 @@ for (cl in as.character(unique(spe$pg_clusters))) {
   if (ncol(spe_cl) == 0) next
 
   save_tissue_heatmaps(spe_cl, genes_use, paste0("heatmap_before_subclustering_", cl),
+                       title  = paste0("Cluster ", cl, " (before subclustering)"),
                        subdir = "heatmap_before_subclustering")
 }
 ```
@@ -592,6 +622,7 @@ for (cl in clusters) {
   if (ncol(spe_cl) == 0) next
 
   save_tissue_heatmaps(spe_cl, genes_use, paste0("heatmap_after_subclustering_", cl),
+                       title  = paste0("Cluster ", cl, " (after subclustering)"),
                        subdir = "heatmap_after_subclustering")
 }
 
@@ -658,12 +689,12 @@ write_xlsx(
 
 ## Annotation and merging of clusters
 
-Next, we read assigned celltype and metacluster-labels for clusters from the Supplementary Table provided on Zenodo [(Supplementary_Tables/20260526_Suppl_Table3.xlsx)](https://doi.org/10.5281/zenodo.13220634). These have been assigned based on thorough examination of images and co-expressions and using literature. The sheet must contain the columns `cluster`, `celltype` and `metacluster`.
+Next, we read assigned celltype and metacluster-labels for clusters from the Supplementary Table provided on Zenodo [(Supplementary_Tables/20261130_Suppl_Table3.xlsx)](https://doi.org/10.5281/zenodo.13220634). These have been assigned based on thorough examination of images and co-expressions and using literature. The sheet must contain the columns `cluster`, `celltype` and `metacluster`.
 Let's start with celltype assignments...
 
 ```{r annotations-celltypes}
 # Supplementary table: inside the cohort dir or beside it.
-.suppl_cands <- file.path(c(params$input, dirname(params$input)), "Supplementary_Tables", "20260526_Suppl_Table3.xlsx")
+.suppl_cands <- file.path(c(params$input, dirname(params$input)), "Supplementary_Tables", "20261130_Suppl_Table3.xlsx")
 file_path <- .suppl_cands[file.exists(.suppl_cands)][1]
 if (is.na(file_path)) stop("Supplementary table not found in:\n  ", paste(.suppl_cands, collapse = "\n  "))
 annotation <- read_excel(file_path, sheet = "Sheet1")
@@ -816,6 +847,7 @@ for (cl in clusters) {
   if (ncol(spe_cl) == 0) next
 
   save_tissue_heatmaps(spe_cl, genes_use, paste0("heatmap_celltype_", safe_name),
+                       title  = cl,
                        subdir = "heatmap_celltype")
 }
 ```
