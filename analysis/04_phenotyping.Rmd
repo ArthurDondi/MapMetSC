@@ -22,7 +22,7 @@ if (!dir.exists(plot_dir)) {
 date_prefix <- format(Sys.Date(), "%Y%m%d")
 
 # Helper: save a plot (ggplot, ComplexHeatmap, or base R)
-save_plot <- function(plot_obj, filename, width = 8, height = 6, dpi = 300, subdir = NULL) {
+save_plot <- function(plot_obj, filename, width = 8, height = 6, dpi = 300, subdir = NULL, ...) {
   out_dir <- if (is.null(subdir)) plot_dir else file.path(plot_dir, subdir)
   if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
   full_path <- file.path(out_dir, paste0(date_prefix, "_", filename))
@@ -31,7 +31,7 @@ save_plot <- function(plot_obj, filename, width = 8, height = 6, dpi = 300, subd
     ggsave(full_path, plot = plot_obj, width = width, height = height, dpi = dpi)
   } else if (inherits(plot_obj, "Heatmap") || inherits(plot_obj, "HeatmapList")) {
     pdf(full_path, width = width, height = height)
-    draw(plot_obj)
+    draw(plot_obj, ...)  # ... e.g. ht_gap for heatmap lists
     dev.off()
   } else {
     # base R / already-rendered plots
@@ -261,24 +261,78 @@ plot_cluster_bubble(
 ## Clustered heatmaps for each cluster before subclustering
 
 Single-cell marker heatmaps per phenograph cluster, before the GMM
-subclustering. Each heatmap is split into a BM and a PT part: up to 10,000
-random cells are plotted per tissue (all cells if there are fewer), cells are
-clustered independently within each tissue, and the title of each part gives
-how many of the tissue's cells in that cluster are shown. The same layout is
-used for the heatmaps after subclustering and for the celltype heatmaps below.
+subclustering. Two heatmaps are saved per cluster:
 
-```{r tissue-split-heatmap-helper}
+* `<name>.pdf`: up to 10,000 random cells of the cluster (all if fewer),
+  clustered together, with a BM/PT colour bar on top.
+* `<name>_BM_vs_PT.pdf`: one equal-width part per tissue, up to 10,000 random
+  cells per tissue (all if fewer), each part clustered and scaled
+  independently; the title of each part gives how many of the tissue's cells
+  in that cluster are plotted.
+
+The same two heatmaps are made after subclustering and for each celltype below.
+
+```{r tissue-heatmap-helpers}
 library(ComplexHeatmap)
 library(circlize)
 library(viridis)
 
-# One single-cell heatmap with a column slice per tissue (BM | PT).
-# - up to `max_cells` random cells per tissue (all cells if fewer)
-# - columns (cells) are clustered independently within each tissue;
-#   rows (markers) are clustered once over all plotted cells
-# - each marker is scaled to its max over all plotted cells (as
-#   dittoHeatmap(scaled.to.max = TRUE)), so both parts share one colour scale
-# - each part's title gives "<plotted> / <total> cells"
+# Tissue colours (COL_TISSUE) come from the central colour file
+for (mapmet_cc_path in c("analysis/00_MapMet_color_code.R", "00_MapMet_color_code.R", "../analysis/00_MapMet_color_code.R"))
+  if (file.exists(mapmet_cc_path)) { source(mapmet_cc_path); break }
+
+heatmap_cols <- colorRamp2(seq(0, 1, length.out = 100), viridis(100))
+fmt_n <- function(x) formatC(x, format = "d", big.mark = ",")
+
+# Scale each marker to its max over the given cells (as
+# dittoHeatmap(scaled.to.max = TRUE)); all-zero markers stay 0.
+scale_to_max <- function(mat) {
+  row_max <- apply(mat, 1, max)
+  row_max[row_max == 0] <- 1
+  mat / row_max
+}
+
+# Previous layout: up to `max_cells` random cells (all if fewer), clustered
+# together, with a BM/PT colour bar on top.
+plot_tissue_combined_heatmap <- function(spe_sub, genes, max_cells = 10000,
+                                         assay_name = "counts") {
+  tissue <- as.character(spe_sub$tissue)
+  idx <- seq_len(ncol(spe_sub))
+  if (length(idx) > max_cells) idx <- sample(idx, max_cells)
+
+  mat <- scale_to_max(as.matrix(assay(spe_sub, assay_name)[genes, idx, drop = FALSE]))
+  mat <- mat[rowSums(mat) > 0, , drop = FALSE]  # drop all-zero markers
+
+  tissues <- intersect(names(COL_TISSUE), unique(tissue))
+  per_tissue <- vapply(tissues, function(t)
+    sprintf("%s: %s / %s", t, fmt_n(sum(tissue[idx] == t)), fmt_n(sum(tissue == t))),
+    character(1))
+
+  Heatmap(
+    mat,
+    name              = "scaled\nexpression",
+    col               = heatmap_cols,
+    top_annotation    = HeatmapAnnotation(
+      tissue = factor(tissue[idx], levels = tissues),
+      col    = list(tissue = COL_TISSUE[tissues]),
+      annotation_name_side = "left"
+    ),
+    cluster_columns   = ncol(mat) > 1,
+    cluster_rows      = nrow(mat) > 1,
+    column_title      = sprintf("%s / %s cells plotted (%s)", fmt_n(length(idx)),
+                                fmt_n(ncol(spe_sub)), paste(per_tissue, collapse = ", ")),
+    column_title_gp   = gpar(fontsize = 11, fontface = "bold"),
+    show_column_names = FALSE,
+    row_names_gp      = gpar(fontsize = 8),
+    use_raster        = TRUE
+  )
+}
+
+# Split layout: one equal-width heatmap per tissue (BM | PT), up to `max_cells`
+# random cells per tissue (all if fewer). Cells are clustered and markers are
+# scaled to their max independently within each tissue; markers (rows) share
+# one order, clustered over both parts. Each part's title gives
+# "<plotted> / <total> cells" for that tissue.
 plot_tissue_split_heatmap <- function(spe_sub, genes, max_cells = 10000,
                                       tissues = c("BM", "PT"),
                                       assay_name = "counts") {
@@ -287,34 +341,53 @@ plot_tissue_split_heatmap <- function(spe_sub, genes, max_cells = 10000,
   if (length(tissues) == 0) return(NULL)
 
   n_total <- vapply(tissues, function(t) sum(tissue == t), integer(1))
-  picked  <- lapply(tissues, function(t) {
+  mats <- lapply(tissues, function(t) {
     idx <- which(tissue == t)
     if (length(idx) > max_cells) idx <- sample(idx, max_cells)
-    idx
+    scale_to_max(as.matrix(assay(spe_sub, assay_name)[genes, idx, drop = FALSE]))
   })
-  n_plot <- lengths(picked)
+  n_plot <- vapply(mats, ncol, integer(1))
 
-  mat <- as.matrix(assay(spe_sub, assay_name)[genes, unlist(picked), drop = FALSE])
-  row_max <- apply(mat, 1, max)
-  mat <- mat[row_max > 0, , drop = FALSE] / row_max[row_max > 0]  # drop all-zero markers
+  # drop markers that are zero in every part; one row order for all parts
+  keep <- Reduce(`|`, lapply(mats, function(m) rowSums(m) > 0))
+  mats <- lapply(mats, function(m) m[keep, , drop = FALSE])
+  row_clust <- if (sum(keep) > 1) hclust(dist(do.call(cbind, mats))) else FALSE
 
-  Heatmap(
-    mat,
-    name                 = "scaled\nexpression",
-    col                  = colorRamp2(seq(0, 1, length.out = 100), viridis(100)),
-    column_split         = factor(rep(tissues, n_plot), levels = tissues),
-    cluster_columns      = TRUE,
-    cluster_column_slices = FALSE,   # keep BM | PT order
-    column_gap           = unit(3, "mm"),
-    column_title         = sprintf("%s: %s / %s cells plotted", tissues,
-                                   formatC(n_plot, format = "d", big.mark = ","),
-                                   formatC(n_total, format = "d", big.mark = ",")),
-    column_title_gp      = gpar(fontsize = 11, fontface = "bold"),
-    show_column_names    = FALSE,
-    cluster_rows         = TRUE,
-    row_names_gp         = gpar(fontsize = 8),
-    use_raster           = TRUE
-  )
+  ht_list <- NULL
+  for (i in seq_along(tissues)) {
+    first <- i == 1
+    last  <- i == length(tissues)
+    ht_list <- ht_list + Heatmap(
+      mats[[i]],
+      name                 = paste0("scaled_", tissues[i]),
+      col                  = heatmap_cols,
+      heatmap_legend_param = list(title = "scaled\nexpression\n(per tissue)"),
+      show_heatmap_legend  = first,
+      width                = unit(1, "null"),  # equal widths
+      cluster_columns      = ncol(mats[[i]]) > 1,
+      cluster_rows         = row_clust,
+      show_row_dend        = first,
+      show_row_names       = last,
+      column_title         = sprintf("%s: %s / %s cells plotted", tissues[i],
+                                     fmt_n(n_plot[i]), fmt_n(n_total[i])),
+      column_title_gp      = gpar(fontsize = 11, fontface = "bold",
+                                  fill = COL_TISSUE[[tissues[i]]]),
+      show_column_names    = FALSE,
+      row_names_gp         = gpar(fontsize = 8),
+      use_raster           = TRUE
+    )
+  }
+  ht_list
+}
+
+# Save both layouts for one cluster/celltype.
+save_tissue_heatmaps <- function(spe_sub, genes, name, subdir, max_cells = 10000) {
+  save_plot(plot_tissue_combined_heatmap(spe_sub, genes, max_cells),
+            paste0(name, ".pdf"), width = 14, height = 6, subdir = subdir)
+  p_split <- plot_tissue_split_heatmap(spe_sub, genes, max_cells)
+  if (!is.null(p_split))
+    save_plot(p_split, paste0(name, "_BM_vs_PT.pdf"), width = 14, height = 6,
+              subdir = subdir, ht_gap = unit(5, "mm"))
 }
 ```
 
@@ -332,16 +405,8 @@ for (cl in as.character(unique(spe$pg_clusters))) {
   # skip empty clusters
   if (ncol(spe_cl) == 0) next
 
-  p1 <- plot_tissue_split_heatmap(spe_cl, genes = genes_use, max_cells = 10000)
-  if (is.null(p1)) next  # no BM/PT cells
-
-  save_plot(
-    p1,
-    paste0("heatmap_before_subclustering_", cl, ".pdf"),
-    width = 14,
-    height = 6,
-    subdir = "heatmap_before_subclustering"
-  )
+  save_tissue_heatmaps(spe_cl, genes_use, paste0("heatmap_before_subclustering_", cl),
+                       subdir = "heatmap_before_subclustering")
 }
 ```
 
@@ -506,14 +571,16 @@ print(p_after)
 
 ## Clustered heatmaps for each cluster
 
-Same BM | PT split heatmaps as before subclustering (up to 10,000 random cells
-per tissue, clustered independently), on the clusters after subclustering.
+Same two heatmaps as before subclustering (all cells together with a BM/PT bar,
+and the equal-width BM | PT split), on the clusters after subclustering.
 
 ```{r}
 library(dittoSeq)
 library(ggplot2)
 
 clusters <- unique(colData(spe)$pg_clusters)
+
+set.seed(221228)
 
 genes_use <- rownames(spe)[!grepl("-80|PARP|IDO|IF2_GD2|IF3_CD45_CD56|DAPI|DNA|H4K12Ac|H3K9Ac|CXCR2|PNMT|Fibro|FOXP3", rownames(spe))]
 
@@ -524,16 +591,8 @@ for (cl in clusters) {
   # skip empty clusters
   if (ncol(spe_cl) == 0) next
 
-  p1 <- plot_tissue_split_heatmap(spe_cl, genes = genes_use, max_cells = 10000)
-  if (is.null(p1)) next  # no BM/PT cells
-
-  save_plot(
-    p1,
-    paste0("heatmap_after_subclustering_", cl, ".pdf"),
-    width = 14,
-    height = 6,
-    subdir = "heatmap_after_subclustering"
-  )
+  save_tissue_heatmaps(spe_cl, genes_use, paste0("heatmap_after_subclustering_", cl),
+                       subdir = "heatmap_after_subclustering")
 }
 
 ```
@@ -727,7 +786,7 @@ save_plot(p2, "umap-metaclusters.pdf", width = 13, height = 8)
 p2
 ```
 
-Finally, we plot a validation heatmap of the cells in each celltype, split into BM and PT (up to 10,000 random cells per tissue, clustered independently).
+Finally, we plot validation heatmaps of the cells in each celltype: all cells together with a BM/PT bar, and the equal-width BM | PT split (see "Clustered heatmaps for each cluster before subclustering").
 
 ```{r}
 library(dittoSeq)
@@ -742,6 +801,7 @@ genes_use <- rownames(spe)[
          rownames(spe))
 ]
 
+set.seed(221228)
 for (cl in clusters) {
   
   # safe filename from celltype
@@ -755,11 +815,8 @@ for (cl in clusters) {
   # skip empty celltypes
   if (ncol(spe_cl) == 0) next
 
-  p1 <- plot_tissue_split_heatmap(spe_cl, genes = genes_use, max_cells = 10000)
-  if (is.null(p1)) next  # no BM/PT cells
-
-  filename <- paste0("heatmap_celltype_", safe_name, ".pdf")
-  save_plot(p1, filename = filename, width = 14, height = 6, subdir = "heatmap_celltype")
+  save_tissue_heatmaps(spe_cl, genes_use, paste0("heatmap_celltype_", safe_name),
+                       subdir = "heatmap_celltype")
 }
 ```
 ## Save object

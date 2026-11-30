@@ -180,6 +180,12 @@ COL_SEX <- c(
   "m"   = rgb(  5, 113, 176, maxColorValue = 255)   # blue
 )
 
+# ---- Tissue: bone marrow vs primary tumor (02_QC_1.Rmd, 04_phenotyping.Rmd) --
+COL_TISSUE <- c(
+  "BM" = "skyblue",
+  "PT" = "orange"
+)
+
 # ---- Lee et al. reference: extra label colors (06.4_correlation_Lee.Rmd) ----
 # Added on top of the per-celltype colors read from Lee/celltype_metacluster.csv.
 COL_LEE_EXTRA <- c("tumor" = "grey70", "other" = "goldenrod1")  # grey70: visible on white
